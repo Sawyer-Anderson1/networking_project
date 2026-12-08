@@ -4,6 +4,8 @@
 #include "project_502/md5_handler.h"
 
 #include <stdio.h>
+#include <dirent.h>
+#include <sys/time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -83,6 +85,9 @@ static int connect_to(struct in_addr ip, unsigned short port)
     addr.sin_port = htons(port);
     addr.sin_addr = ip;
 
+    struct timeval timeout = {5, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0)
     {
         close(s);
@@ -196,6 +201,8 @@ static void detect_own_ip(void)
 
 /* ------------------------------------------------------------ upload server */
 
+static ssize_t shared_read(const char *, unsigned long long, size_t, void *);
+
 static void *serve_peer(void *arg)
 {
     int fd = (int)(intptr_t)arg;
@@ -220,18 +227,8 @@ static void *serve_peer(void *arg)
             continue;
         }
 
-        char path[600];
-        snprintf(path, sizeof(path), "%s/%s", upload_cfg.peer_data_folder, name);
-        int ffd = open(path, O_RDONLY);
-        if (ffd < 0)
-        {
-            send_all(fd, "<GET ferr>\n", 11);
-            continue;
-        }
-
         unsigned char data[MAX_CHUNK_SIZE];
-        ssize_t got = pread(ffd, data, (size_t)size, (off_t)start);
-        close(ffd);
+        ssize_t got = shared_read(name,start,(size_t)size,data);
         if (got <= 0)
         {
             send_all(fd, "<GET invalid>\n", 14);
@@ -366,211 +363,450 @@ static void cmd_updatetracker_auto(const char *filename, const char *start_s, co
     }
 }
 
-/* Sequential single-peer download for the midterm demo */
-static void download_file_from_peer(const char *filename, uint64_t filesize,
-                                    const char *expected_md5, const char *peer_ip_str,
-                                    unsigned short peer_port)
+#define SEGMENT_BYTES (64ULL * MAX_CHUNK_SIZE)
+#define DOWNLOAD_WORKERS 8
+typedef unsigned long long Byte;
+typedef struct {
+    struct in_addr ip;
+    unsigned port;
+    Byte first, end;
+    long long stamp;
+    int failed;
+} Source;
+
+typedef struct {
+    char name[256], md5[33], data[720], map[730], final[600], cache[610], dir[610];
+    Byte size;
+    Source *sources;
+    size_t count;
+} Transfer;
+
+static int valid_name(const char *s)
 {
-    struct in_addr peer_ip;
-    if (inet_pton(AF_INET, peer_ip_str, &peer_ip) != 1)
-        return;
-
-    int s = connect_to(peer_ip, peer_port);
-    if (s < 0)
-    {
-        printf("Could not connect to peer %s:%u\n", peer_ip_str, peer_port);
-        return;
-    }
-
-    char out_path[600];
-    snprintf(out_path, sizeof(out_path), "%s/%s", upload_cfg.peer_data_folder, filename);
-    FILE *out = fopen(out_path, "wb");
-    if (!out)
-    {
-        perror("fopen");
-        close(s);
-        return;
-    }
-
-    printf("Downloading %s (%llu bytes) from %s:%u...\n",
-           filename, (unsigned long long)filesize, peer_ip_str, peer_port);
-
-    uint64_t offset = 0;
-    while (offset < filesize)
-    {
-        uint64_t chunk = filesize - offset;
-        if (chunk > MAX_CHUNK_SIZE)
-            chunk = MAX_CHUNK_SIZE;
-
-        char req[512], header[64];
-        unsigned char data[MAX_CHUNK_SIZE];
-        unsigned long got = 0;
-
-        snprintf(req, sizeof(req), "<GET %s %llu %llu>\n",
-                 filename, (unsigned long long)offset, (unsigned long long)chunk);
-
-        if (send_all(s, req, strlen(req)) < 0 ||
-            read_line(s, header, sizeof(header)) < 0 ||
-            sscanf(header, "<GET ok %lu>", &got) != 1 ||
-            got != chunk ||
-            read_full(s, data, got) < 0)
-        {
-            printf("Transfer error at byte %llu\n", (unsigned long long)offset);
-            fclose(out);
-            close(s);
-            return;
-        }
-
-        fwrite(data, 1, got, out);
-        offset += got;
-    }
-
-    fclose(out);
-    close(s);
-
-    char actual_md5[MD5_HEX_LEN];
-    if (compute_file_md5_hex(out_path, actual_md5) == 0 &&
-        strncmp(actual_md5, expected_md5, 32) == 0)
-    {
-        printf("File %s download complete (MD5 verified: %s)\n", filename, actual_md5);
-    }
-    else
-    {
-        printf("File %s downloaded, but MD5 mismatch!\n", filename);
-    }
+    return *s && *s != '.' && !strchr(s, '/') && !strpbrk(s, " <>\r\n\t");
 }
 
-/* Requests <GET filename.track>, verifies tracker MD5, and downloads the file */
-static void cmd_get(const char *trackname)
+static int metadata(FILE *file, const char *name, Transfer *t, int sources)
 {
-    char msg[512];
-    snprintf(msg, sizeof(msg), "<GET %s>\n", trackname);
+    char line[2048], stored[256] = "";
+    int has_size = 0;
+    if (!valid_name(name) || strlen(name) >= sizeof(t->name)) return 0;
+    while (fgets(line, sizeof(line), file)) {
+        if (sscanf(line, "Filename: %255s", stored) == 1) continue;
+        if (sscanf(line, "Filesize: %llu", &t->size) == 1) { has_size = 1; continue; }
+        if (sscanf(line, "MD5: %32s", t->md5) == 1) continue;
+        Source s = {0};
+        char ip[16];
+        if (sources && sscanf(line, "%15[^:]:%u:%llu:%llu:%lld", ip, &s.port,
+                &s.first, &s.end, &s.stamp) == 5 && s.port && s.port <= 65535 &&
+                inet_pton(AF_INET, ip, &s.ip) == 1 &&
+                (strcmp(ip, my_ip) || s.port != upload_cfg.peer_port)) {
+            Source *p = realloc(t->sources, (t->count + 1) * sizeof(s));
+            if (!p) return 0;
+            t->sources = p;
+            p[t->count++] = s;
+        }
+    }
+    if (ferror(file) || !has_size || t->size > INT64_MAX || strcmp(name, stored) ||
+        strlen(t->md5) != 32 || strspn(t->md5, "0123456789abcdefABCDEF") != 32) return 0;
+    strcpy(t->name, name);
+    snprintf(t->final, sizeof(t->final), "%s/%s", upload_cfg.peer_data_folder, name);
+    snprintf(t->cache, sizeof(t->cache), "%s.track", t->final);
+    snprintf(t->dir, sizeof(t->dir), "%s/.downloads/%s",upload_cfg.peer_data_folder,name);
+    snprintf(t->data, sizeof(t->data), "%s/%s-%llu.part",t->dir,t->md5,t->size);
+    snprintf(t->map, sizeof(t->map), "%s.map", t->data);
+    return 1;
+}
+
+static int cached(Transfer *t, const char *name, int sources)
+{
+    char path[610];
+    snprintf(path, sizeof(path), "%s/%s.track", upload_cfg.peer_data_folder, name);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int ok = metadata(f, name, t, sources);
+    fclose(f);
+    return ok;
+}
+
+static int marked(int fd, Byte index)
+{
+    char flag;
+    return pread(fd, &flag, 1, index) == 1 && flag == 1;
+}
+
+static ssize_t shared_read(const char *name, Byte start, size_t size, void *buf)
+{
+    if (!valid_name(name) || start > INT64_MAX - size) return -1;
+    Transfer t = {0};
+    char path[600];
+    snprintf(path, sizeof(path), "%s/%s", upload_cfg.peer_data_folder, name);
+    if (cached(&t, name, 0)) {
+        if (start >= t.size || size > t.size - start) return -1;
+        int map = open(t.map, O_RDONLY);
+        int data = open(t.data, O_RDONLY);
+        int ready = map >= 0 && data >= 0 && marked(map, start / SEGMENT_BYTES) &&
+                    marked(map, (start + size - 1) / SEGMENT_BYTES);
+        if (map >= 0) close(map);
+        ssize_t n = ready ? pread(data, buf, size, start) : -1;
+        if (data >= 0) close(data);
+        if (n == (ssize_t)size) return n;
+        /* Publication can race an upload: recheck the cache before opening the final file. */
+        if (access(t.cache, F_OK) == 0) return -1;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = pread(fd, buf, size, start);
+    close(fd);
+    return n == (ssize_t)size ? n : -1;
+}
+
+static void advertise(const char *name, Byte first, Byte end)
+{
+    char msg[512], expected[320];
+    snprintf(msg, sizeof(msg), "<updatetracker %s %llu %llu %s %u>\n",
+             name, first, end, my_ip, upload_cfg.peer_port);
+    snprintf(expected, sizeof(expected), "<updatetracker %s succ>\n", name);
     char *reply = tracker_request(msg);
-    if (!reply)
-        return;
-
-    /* Print raw tracker response for the midterm demo */
-    printf("%s", reply);
-
-    const char *begin = "<REP GET BEGIN>\n";
-    if (strncmp(reply, begin, strlen(begin)) != 0)
-    {
-        free(reply);
-        return;
-    }
-
-    char *content = reply + strlen(begin);
-    if (*content == '<')
-        content++; /* Compat with tracker_commands.c wrapping content in '<...>' */
-
-    char *endtag = strstr(content, "<REP GET END ");
-    if (!endtag)
-    {
-        free(reply);
-        return;
-    }
-
-    size_t clen = (size_t)(endtag - content);
-    /* Strip trailing '>' and '\n' added by tracker_commands.c before <REP GET END */
-    if (clen >= 2 && content[clen - 2] == '>' && content[clen - 1] == '\n')
-        clen -= 2;
-    else if (clen >= 1 && content[clen - 1] == '\n')
-        clen -= 1;
-
-    char tracker_md5[MD5_HEX_LEN] = "";
-    sscanf(endtag, "<REP GET END %32s>", tracker_md5);
-
-    char got_md5[MD5_HEX_LEN];
-    if (compute_md5_hex((unsigned char *)content, clen, got_md5) == 0 &&
-        strncmp(got_md5, tracker_md5, 32) == 0)
-    {
-        printf("[+] Tracker file MD5 verified (%s)\n", got_md5);
-    }
-    else
-    {
-        printf("[!] Tracker file MD5 mismatch (got %s, expected %s)\n", got_md5, tracker_md5);
-        free(reply); // Release the received response from memory
-        return; // Stop before saving or using unverified tracker data
-    }
-
-    char tracker_path[600]; // Reserve space for the dest path.
-    snprintf(tracker_path, sizeof(tracker_path), "%s/%s", //dest path
-            upload_cfg.peer_data_folder, trackname);  // Combine the shared folder and tracker filename.
-
-    FILE *tracker_file = fopen(tracker_path, "wb"); //open file
-    if (!tracker_file) //check if opened sucessfully
-    {
-        perror("Could not save tracker file");
-        free(reply); // Release the received response from memory.
-        return; // Stop because the tracker file cannot be saved.
-    }
-
-    int saved = fwrite(content, 1, clen, tracker_file) == clen; // Check that all bytes were written
-    if (fclose(tracker_file) != 0) // Check for errors when closing.
-        saved = 0; // Mark the save as failed.
-
-    if (!saved)
-    {
-        fprintf(stderr, "Failed to write tracker file\n");
-        unlink(tracker_path); // Delete the incomplete file.
-        free(reply); // Free the response memory.
-        return; // Stop here.
-    }
-
-printf("Tracker file saved to %s\n", tracker_path);
-
-    /* Parse tracker file for filename, filesize, file MD5, and first available peer */
-    char *text = strndup(content, clen);
+    if (!reply || strcmp(reply, expected))
+        fprintf(stderr, "Range update pending for %s [%llu,%llu)\n", name, first, end);
     free(reply);
+}
 
-    char filename[256] = "", file_md5[MD5_HEX_LEN] = "", peer_ip[32] = "";
-    uint64_t filesize = 0;
-    unsigned int peer_port = 0;
+typedef struct {
+    Transfer *t;
+    Source *src;
+    Byte first, end;
+    int data, map, status;
+} Piece;
 
-    char *save = NULL;
-    for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
-    {
-        while (isspace((unsigned char)*line))
-            line++;
-        if (*line == '\0' || *line == '#')
-            continue;
+static void *fetch_piece(void *arg)
+{
+    Piece *p = arg;
+    Byte at = p->first;
+    while (at < p->end) {
+        if (at != p->first) {
+            Source *next = NULL;
+            for (size_t i = 0; i < p->t->count; i++) {
+                Source *candidate = &p->t->sources[i];
+                if (!candidate->failed && candidate->first <= at && candidate->end > at &&
+                    (!next || candidate->stamp > next->stamp)) next = candidate;
+            }
+            if (!next) return NULL;
+            p->src = next;
+        }
+        Byte limit = p->end < p->src->end ? p->end : p->src->end;
+        int s = connect_to(p->src->ip, p->src->port);
+        if (s < 0) return NULL;
+        char ip[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &p->src->ip, ip, sizeof(ip));
+        printf("Peer %u downloading %s [%llu,%llu) from %s:%u\n",
+               upload_cfg.peer_port, p->t->name, at, limit, ip, p->src->port);
+        while (at < limit) {
+            unsigned len = limit-at < MAX_CHUNK_SIZE ? (unsigned)(limit-at) : MAX_CHUNK_SIZE;
+            char req[400], header[64], buf[MAX_CHUNK_SIZE];
+            unsigned got;
+            snprintf(req, sizeof(req), "<GET %s %llu %u>\n", p->t->name, at, len);
+            if (send_all(s, req, strlen(req)) || read_line(s, header, sizeof(header)) ||
+                sscanf(header, "<GET ok %u>", &got) != 1 || got != len || read_full(s,buf,len)) {
+                close(s);
+                return NULL;
+            }
+            if (pwrite(p->data, buf, len, at) != (ssize_t)len) {
+                p->status = -1;
+                close(s);
+                return NULL;
+            }
+            at += len;
+        }
+        close(s);
+    }
+    /* Publish the availability byte only after the entire segment reached disk. */
+    char flag = 1;
+    if (fdatasync(p->data) || pwrite(p->map, &flag, 1, p->first / SEGMENT_BYTES) != 1 ||
+        fdatasync(p->map)) { p->status = -1; return NULL; }
+    p->status = 1;
+    advertise(p->t->name, p->first, p->end);
+    return NULL;
+}
 
-        if (strncmp(line, "Filename:", 9) == 0)
-            sscanf(line + 9, " %255s", filename);
-        else if (strncmp(line, "Filesize:", 9) == 0)
-            filesize = strtoull(line + 9, NULL, 10);
-        else if (strncmp(line, "MD5:", 4) == 0)
-            sscanf(line + 4, " %32s", file_md5);
-        else
-        {
-            char ip_tmp[32];
-            unsigned int port_tmp;
-            unsigned long long s_tmp, e_tmp;
-            long ts_tmp;
-            if (sscanf(line, "%31[0-9.]:%u:%llu:%llu:%ld",
-                       ip_tmp, &port_tmp, &s_tmp, &e_tmp, &ts_tmp) == 5)
-            {
-                /* Pick the first peer that isn't ourselves */
-                if (!(strcmp(ip_tmp, my_ip) == 0 && port_tmp == upload_cfg.peer_port))
-                {
-                    snprintf(peer_ip, sizeof(peer_ip), "%s", ip_tmp);
-                    peer_port = port_tmp;
+static Source *choose(Transfer *t, Byte first, Byte end, Piece *batch, int used)
+{
+    Source *best = NULL;
+    for (size_t i = 0; i < t->count; i++) {
+        Source *s = &t->sources[i];
+        if (s->failed || s->first > first || s->end < end) continue;
+        int busy = 0;
+        for (int j = 0; j < used; j++)
+            if (batch[j].src->ip.s_addr == s->ip.s_addr && batch[j].src->port == s->port)
+                busy = 1;
+        if (!busy && (!best || best->stamp < s->stamp)) best = s;
+    }
+    return best;
+}
+
+/* A peer can offer a range shorter than our local checkpoint size. Start
+ * the segment when the available ranges together cover all of its bytes. */
+static int covered(Transfer *t, Byte first, Byte end)
+{
+    while (first < end) {
+        Byte next = first;
+        for (size_t i = 0; i < t->count; i++) {
+            Source *s = &t->sources[i];
+            if (!s->failed && s->first <= first && s->end > next) next = s->end;
+        }
+        if (next == first) return 0;
+        first = next;
+    }
+    return 1;
+}
+
+static int migrate_prefix(Transfer *t, int data, int map)
+{
+    char record[740];
+    snprintf(record, sizeof(record), "%s.progress", t->data);
+    FILE *f = fopen(record, "r");
+    if (!f) return errno == ENOENT;
+    Byte count = 0;
+    struct stat st;
+    int valid = fscanf(f,"%llu",&count)==1 && fstat(data,&st)==0 &&
+                count <= (Byte)st.st_size && count <= t->size &&
+                (count == t->size || count % SEGMENT_BYTES == 0);
+    fclose(f);
+    for (Byte at = 0; valid && at < count; at += SEGMENT_BYTES)
+        if (pwrite(map,"\1",1,at / SEGMENT_BYTES) != 1) return 0;
+    return fdatasync(map) == 0 && unlink(record) == 0;
+}
+
+static int refresh_cache(const char *trackname, const char *name);
+
+static void download(Transfer *t)
+{
+    char actual[33], trackname[264];
+    snprintf(trackname, sizeof(trackname), "%s.track", t->name);
+    struct stat complete;
+    if (stat(t->final, &complete) == 0 && (Byte)complete.st_size == t->size &&
+        compute_file_md5_hex(t->final, actual) == 0 && !strcasecmp(actual, t->md5)) {
+        unlink(t->cache);
+        unlink(t->map);
+        unlink(t->data);
+        rmdir(t->dir);
+        advertise(t->name, 0, t->size);
+        return;
+    }
+    char dir[400];
+    snprintf(dir,sizeof(dir),"%s/.downloads",upload_cfg.peer_data_folder);
+    if (mkdir(dir,0700) && errno != EEXIST) { perror("download directory"); return; }
+    if (mkdir(t->dir,0700) && errno != EEXIST) { perror("file progress directory"); return; }
+    /* Import the contiguous-prefix checkpoint from the earlier downloader. */
+    char old[720], old_record[740], record[740];
+    snprintf(old,sizeof(old),"%s/%s-%llu.part",dir,t->md5,t->size);
+    snprintf(old_record,sizeof(old_record),"%s.progress",old);
+    snprintf(record,sizeof(record),"%s.progress",t->data);
+    if (access(old_record,F_OK)==0) {
+        if (access(t->data,F_OK) && rename(old,t->data)) { perror("import partial file"); return; }
+        if (rename(old_record,record)) { perror("import progress record"); return; }
+    }
+    int data = open(t->data,O_RDWR|O_CREAT,0600);
+    int map = open(t->map,O_RDWR|O_CREAT,0600);
+    if (data < 0 || map < 0 || !migrate_prefix(t,data,map)) goto done;
+    struct stat st;
+    if (fstat(data,&st) || (st.st_size != (off_t)t->size &&
+        (ftruncate(map,(st.st_size / SEGMENT_BYTES)) || ftruncate(data,t->size)))) goto done;
+    Byte cursor = 0;
+    int interval = tracker_cfg.update_interval > 0 ? tracker_cfg.update_interval : 900;
+    time_t refresh_at = time(NULL) + interval;
+    while (cursor < t->size) {
+        if (time(NULL) >= refresh_at) {
+            Transfer latest = {0};
+            if (refresh_cache(trackname, t->name) && cached(&latest, t->name, 1)) {
+                if (strcasecmp(latest.md5, t->md5) || latest.size != t->size) {
+                    free(latest.sources);
+                    goto done;
                 }
+                /* During this attempt, keep trying alternatives to failed endpoints. */
+                for (size_t i = 0; i < t->count; i++) {
+                    if (!t->sources[i].failed) continue;
+                    for (size_t j = 0; j < latest.count; j++)
+                        if (latest.sources[j].ip.s_addr == t->sources[i].ip.s_addr &&
+                            latest.sources[j].port == t->sources[i].port)
+                            latest.sources[j].failed = 1;
+                }
+                free(t->sources);
+                t->sources = latest.sources;
+                t->count = latest.count;
+            } else free(latest.sources);
+            refresh_at = time(NULL) + interval;
+        }
+        Piece batch[DOWNLOAD_WORKERS];
+        pthread_t threads[DOWNLOAD_WORKERS];
+        int used = 0;
+        while (cursor < t->size && marked(map,cursor / SEGMENT_BYTES)) cursor += SEGMENT_BYTES;
+        if (cursor >= t->size) break;
+        for (Byte at = cursor; at < t->size && used < DOWNLOAD_WORKERS; at += SEGMENT_BYTES) {
+            if (marked(map,at / SEGMENT_BYTES)) continue;
+            Byte end = at + SEGMENT_BYTES < t->size ? at + SEGMENT_BYTES : t->size;
+            Source *s = choose(t,at,at+1,batch,used);
+            if (!s) {
+                if ((size_t)used == t->count) break;
+                continue;
+            }
+            if (s->end < end && !covered(t,at,end)) continue;
+            batch[used] = (Piece){t,s,at,end,data,map,0};
+            used++;
+        }
+        if (!used) goto done;
+        int started = 0;
+        while (started < used &&
+               !pthread_create(&threads[started],NULL,fetch_piece,&batch[started])) started++;
+        if (!started) goto done;
+        for (int i = 0; i < started; i++) pthread_join(threads[i],NULL);
+        int disk_error = 0;
+        for (int i = 0; i < started; i++) {
+            if (!batch[i].status) batch[i].src->failed = 1;
+            if (batch[i].status < 0) disk_error = 1;
+        }
+        if (disk_error) { fprintf(stderr,"Could not save segment for %s\n",t->name); goto done; }
+    }
+    if (compute_file_md5_hex(t->data,actual)) goto done;
+    if (strcasecmp(actual,t->md5)) {
+        fprintf(stderr,"Checksum mismatch for %s, resetting segment record\n",t->name);
+        if (ftruncate(map,0)) perror("reset segment record");
+    } else if (rename(t->data,t->final) == 0) {
+        unlink(t->cache);
+        unlink(t->map);
+        rmdir(t->dir);
+        advertise(t->name,0,t->size);
+        printf("File %s download complete (MD5 verified)\n",t->name);
+    } else perror("publish download");
+done:
+    if (map >= 0) close(map);
+    if (data >= 0) close(data);
+}
+
+/* Install a verified cache atomically so upload workers always see a whole file. */
+static int refresh_cache(const char *trackname, const char *name)
+{
+    char msg[400], path[610], tmp[620];
+    snprintf(msg,sizeof(msg),"<GET %s>\n",trackname);
+    char *reply = tracker_request(msg);
+    if (!reply) return 0;
+    const char begin[] = "<REP GET BEGIN>\n<";
+    char *end = strstr(reply,">\n<REP GET END ");
+    char digest[33], actual[33];
+    int ok = 0;
+    if (!strncmp(reply,begin,sizeof(begin)-1) && end && end >= reply+sizeof(begin)-1 &&
+        sscanf(end,">\n<REP GET END %32[0123456789abcdefABCDEF]>",digest)==1) {
+        char *body = reply+sizeof(begin)-1;
+        size_t len = end-body;
+        Transfer t = {0};
+        FILE *input = fmemopen(body,len,"r");
+        if (input) {
+            ok = metadata(input,name,&t,0) && !compute_md5_hex((unsigned char*)body,len,actual) &&
+                 !strcasecmp(actual,digest);
+            fclose(input);
+        }
+        if (ok) {
+            snprintf(path,sizeof(path),"%s/%s",upload_cfg.peer_data_folder,trackname);
+            snprintf(tmp,sizeof(tmp),"%s/.tracker-cache.tmp",upload_cfg.peer_data_folder);
+            FILE *f = fopen(tmp,"wb");
+            ok = 0;
+            if (f) {
+                ok = fwrite(body,1,len,f)==len && fflush(f)==0 && fsync(fileno(f))==0;
+                if (fclose(f)) ok=0;
+                if (ok) ok = rename(tmp,path)==0;
+                if (!ok) unlink(tmp);
             }
         }
     }
-    free(text);
-
-    if (filename[0] && filesize > 0 && peer_ip[0] && peer_port > 0)
-    {
-        download_file_from_peer(filename, filesize, file_md5, peer_ip, (unsigned short)peer_port);
-    }
-    else
-    {
-        printf("[*] Tracker file saved/parsed. (No remote peer found to download %s from)\n",
-               filename[0] ? filename : trackname);
-    }
+    free(reply);
+    return ok;
 }
+
+/* Serialize file-level recovery and interactive GET. Segment workers run concurrently. */
+static pthread_mutex_t transfer_lock = PTHREAD_MUTEX_INITIALIZER;
+static void run_get(const char *trackname)
+{
+    size_t len = strlen(trackname);
+    if (len <= 6 || len-6 >= 256 || strcmp(trackname+len-6,".track") || !valid_name(trackname))
+        return;
+    char name[256];
+    memcpy(name,trackname,len-6);
+    name[len-6]=0;
+    Transfer t = {0};
+    if (!refresh_cache(trackname,name))
+        fprintf(stderr,"Could not refresh %s; checking local cache\n",trackname);
+    if (cached(&t,name,1)) download(&t);
+    free(t.sources);
+}
+
+static void cmd_get(const char *trackname)
+{
+    pthread_mutex_lock(&transfer_lock);
+    run_get(trackname);
+    pthread_mutex_unlock(&transfer_lock);
+}
+
+static int tracker_name(const char *s)
+{
+    size_t n = strlen(s);
+    return n > 6 && !strcmp(s+n-6,".track");
+}
+
+static void renew_partial(const char *trackname)
+{
+    char name[256];
+    size_t n = strlen(trackname)-6;
+    if (n >= sizeof(name)) return;
+    memcpy(name,trackname,n);
+    name[n]=0;
+    Transfer t = {0};
+    if (!cached(&t,name,0)) return;
+    int map = open(t.map,O_RDONLY);
+    if (map < 0) return;
+    Byte at = 0;
+    while (at < t.size) {
+        if (!marked(map,at/SEGMENT_BYTES)) { at+=SEGMENT_BYTES; continue; }
+        Byte first=at;
+        do { at+=SEGMENT_BYTES; } while (at<t.size && marked(map,at/SEGMENT_BYTES));
+        advertise(name,first,at<t.size?at:t.size);
+    }
+    close(map);
+}
+
+static void *maintenance(void *arg)
+{
+    int recover = arg != NULL;
+    do {
+        DIR *dir = opendir(upload_cfg.peer_data_folder);
+        if (dir) {
+            struct dirent *e;
+            while ((e=readdir(dir))) {
+                if (!valid_name(e->d_name)) continue;
+                if (tracker_name(e->d_name)) {
+                    if (recover) {
+                        pthread_mutex_lock(&transfer_lock);
+                        char path[610];
+                        snprintf(path,sizeof(path),"%s/%s",upload_cfg.peer_data_folder,e->d_name);
+                        if (!access(path,F_OK)) run_get(e->d_name);
+                        pthread_mutex_unlock(&transfer_lock);
+                    } else renew_partial(e->d_name);
+                } else if (!recover) {
+                    char path[610], pending[620];
+                    snprintf(path,sizeof(path),"%s/%s",upload_cfg.peer_data_folder,e->d_name);
+                    snprintf(pending,sizeof(pending),"%s.track",path);
+                    struct stat st;
+                    if (access(pending,F_OK) && !stat(path,&st) && S_ISREG(st.st_mode))
+                        advertise(e->d_name,0,st.st_size);
+                }
+            }
+            closedir(dir);
+        }
+        sleep(tracker_cfg.update_interval > 0 ? tracker_cfg.update_interval : 900);
+    } while (1);
+    return NULL;
+}
+
 
 /* ------------------------------------------------------------------------ main */
 
@@ -609,6 +845,14 @@ int main(void)
            my_ip, upload_cfg.peer_port,
            inet_ntoa(tracker_cfg.server_ip), tracker_cfg.server_port,
            upload_cfg.peer_data_folder);
+    pthread_t renew, recover;
+    if (pthread_create(&renew,NULL,maintenance,NULL) ||
+        pthread_create(&recover,NULL,maintenance,&tracker_cfg)) {
+        fprintf(stderr, "Could not start maintenance threads\n");
+        return 1;
+    }
+    pthread_detach(renew);
+    pthread_detach(recover);
     print_help();
 
     char line[1024];
@@ -662,7 +906,7 @@ int main(void)
         {
             if (ntok == 7) /* Manual 6-arg format from rubric */
             {
-                char msg[1024];
+                char msg[sizeof(line) + 3];
                 snprintf(msg, sizeof(msg), "<%s>\n", cmd);
                 char *reply = tracker_request(msg);
                 if (reply)
@@ -682,7 +926,7 @@ int main(void)
         {
             if (ntok == 6) /* Manual 5-arg format from rubric */
             {
-                char msg[1024];
+                char msg[sizeof(line) + 3];
                 snprintf(msg, sizeof(msg), "<%s>\n", cmd);
                 char *reply = tracker_request(msg);
                 if (reply)

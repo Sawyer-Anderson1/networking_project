@@ -675,7 +675,6 @@ void handle_updatetracker_req(int server_worker, UpdateCommand command, const ch
     inet_ntop(AF_INET, &command.peer_ip, ip, sizeof(ip));
 
     char line[2048];
-    int found = 0;
     int error = 0;
 
     // Read the tracker file one line at a time.
@@ -688,16 +687,11 @@ void handle_updatetracker_req(int server_worker, UpdateCommand command, const ch
         // Check whether this line contains peer information.
         int fields = sscanf(line, "%15[^:]:%u:%llu:%llu:%lld", old_ip, &old_port, &start, &end, &timestamp);
 
-        if (fields == 5 && strcmp(old_ip, ip) == 0 && old_port == command.peer_port) 
-        {
-            // Existing peer: replace its byte range and timestamp.
-            if (fprintf(temp, "%s:%u:%llu:%llu:%lld\n", ip, (unsigned int)command.peer_port, (unsigned long long)command.start_byte, (unsigned long long)command.end_byte, (long long)time(NULL)) < 0) 
-            {
-                error = 1;
-            }
-
-            found = 1;
-        } 
+        /* A larger announcement supersedes contained ranges. Keep disjoint
+         * entries for the same peer so concurrent segments remain visible. */
+        if (fields == 5 && !strcmp(old_ip,ip) && old_port == command.peer_port &&
+            start >= command.start_byte && end <= command.end_byte)
+            continue;
         else 
         {
             // Keep all other lines unchanged.
@@ -709,7 +703,7 @@ void handle_updatetracker_req(int server_worker, UpdateCommand command, const ch
     }
 
     // New peer: append its information.
-    if (!found && !error) 
+    if (!error)
     {
         if (fprintf(temp, "%s:%u:%llu:%llu:%lld\n", ip, (unsigned int)command.peer_port, (unsigned long long)command.start_byte, (unsigned long long)command.end_byte, (long long)time(NULL)) < 0) 
         {
