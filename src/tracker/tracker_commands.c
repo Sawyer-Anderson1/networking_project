@@ -615,7 +615,7 @@ UpdateCommand tokenize_updatemsg(const char *read_msg)
     return command_args;
 }
 
-void handle_updatetracker_req(int server_worker, UpdateCommand command, const char *shared_directory)
+void handle_updatetracker_req(int server_worker, UpdateCommand command, const char *shared_directory, int dead_peer_timeout)
 {
     char filepath[1024];
     char response[512];
@@ -674,6 +674,7 @@ void handle_updatetracker_req(int server_worker, UpdateCommand command, const ch
     char ip[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &command.peer_ip, ip, sizeof(ip));
 
+time_t now = time(NULL);
     char line[2048];
     int error = 0;
 
@@ -687,25 +688,35 @@ void handle_updatetracker_req(int server_worker, UpdateCommand command, const ch
         // Check whether this line contains peer information.
         int fields = sscanf(line, "%15[^:]:%u:%llu:%llu:%lld", old_ip, &old_port, &start, &end, &timestamp);
 
-        /* A larger announcement supersedes contained ranges. Keep disjoint
-         * entries for the same peer so concurrent segments remain visible. */
-        if (fields == 5 && !strcmp(old_ip,ip) && old_port == command.peer_port &&
-            start >= command.start_byte && end <= command.end_byte)
-            continue;
-        else 
+        if (fields == 5)
         {
-            // Keep all other lines unchanged.
-            if (fputs(line, temp) == EOF)
+            // Remove dead peers whose update interval has elapsed.
+            if (dead_peer_timeout > 0 && ((long long)now - timestamp) > dead_peer_timeout)
             {
-                error = 1;
+                printf("Removed dead peer %s:%u from %s.track\n", old_ip, old_port, command.filename);
+                continue;
             }
+
+            /* A larger announcement supersedes contained ranges. Keep disjoint
+             * entries for the same peer so concurrent segments remain visible. */
+            if (!strcmp(old_ip, ip) && old_port == command.peer_port &&
+                start >= command.start_byte && end <= command.end_byte)
+            {
+                continue;
+            }
+        }
+
+        // Keep all other lines unchanged.
+        if (fputs(line, temp) == EOF)
+        {
+            error = 1;
         }
     }
 
     // New peer: append its information.
     if (!error)
     {
-        if (fprintf(temp, "%s:%u:%llu:%llu:%lld\n", ip, (unsigned int)command.peer_port, (unsigned long long)command.start_byte, (unsigned long long)command.end_byte, (long long)time(NULL)) < 0) 
+        if (fprintf(temp, "%s:%u:%llu:%llu:%lld\n", ip, (unsigned int)command.peer_port, (unsigned long long)command.start_byte, (unsigned long long)command.end_byte, (long long)now) < 0) 
         {
             error = 1;
         }
