@@ -44,6 +44,6 @@ int handle_get_req(int server_worker, const char *fname, const char *shared_dire
 CreateCommand tokenize_createmsg(const char *read_msg);
 void handle_createtracker_req(int server_worker, CreateCommand command, const char *shared_directory);
 UpdateCommand tokenize_updatemsg(const char *read_msg);
-void handle_updatetracker_req(int server_worker, UpdateCommand command, const char *shared_directory);
+void handle_updatetracker_req(int server_worker, UpdateCommand command, const char *shared_directory, int dead_peer_timeout);
 
 #endif
