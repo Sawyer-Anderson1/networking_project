@@ -51,7 +51,7 @@ int main(void)
 {
 	pid_t pid;
 	struct sockaddr_in server_addr, client_addr;
-	int yes;
+	int yes = 1;
 	int sockid;
 
 	signal(SIGPIPE, SIG_IGN); // a peer hanging up must not kill the whole tracker
