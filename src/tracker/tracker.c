@@ -173,12 +173,14 @@ int main(void)
 	} // accept loop ends
 } // main fun ends
 
-void peer_handler(int sock_child, const char *shared_directory)
+void peer_handler(int sock_child, const char *shared_directory, int dead_peer_timeout)
 { // function for file transfer. child process will call this function
 	// start handiling client request
 	int length;
 	char read_msg[MAXLINE];
 	length = read(sock_child, read_msg, MAXLINE - 1);
+	if (length <= 0)
+		return;
 
 	read_msg[length] = '\0';
 	if ((strcmp(read_msg, "REQ LIST") == 0) || (strcmp(read_msg, "req list") == 0) || (strcmp(read_msg, "<REQ LIST>") == 0) || (strcmp(read_msg, "<REQ LIST>\n") == 0))
@@ -206,7 +208,7 @@ void peer_handler(int sock_child, const char *shared_directory)
 	else if ((strstr(read_msg, "updatetracker") != NULL) || (strstr(read_msg, "Updatetracker") != NULL) || (strstr(read_msg, "UPDATETRACKER") != NULL))
 	{ // get command received
 		UpdateCommand command_struct = tokenize_updatemsg(read_msg);
-		handle_updatetracker_req(sock_child, command_struct, shared_directory);
+		handle_updatetracker_req(sock_child, command_struct, shared_directory, dead_peer_timeout);
 	}
 
 } // end client handler function
