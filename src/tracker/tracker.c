@@ -159,6 +159,7 @@ int main(void)
 		}
 		args->sock_child = sock_child;
 		args->shared_directory = shared_directory;
+		args->dead_peer_timeout = dead_peer_timeout;
 
 		pthread_t tid;
 		if (pthread_create(&tid, NULL, worker_thread, args) != 0)
