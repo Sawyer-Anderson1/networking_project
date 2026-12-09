@@ -31,16 +31,17 @@ typedef struct
 {
 	int sock_child;
 	const char *shared_directory;
+	int dead_peer_timeout;
 } WorkerArgs;
 
-void peer_handler(int sock_child, const char *shared_directory);
+void peer_handler(int sock_child, const char *shared_directory, int dead_peer_timeout);
 
 // Worker thread: servers one peer, then closes the connection
 void *worker_thread(void *arg)
 {
 	WorkerArgs *args = (WorkerArgs *)arg;
 
-	peer_handler(args->sock_child, args->shared_directory);
+	peer_handler(args->sock_child, args->shared_directory, args->dead_peer_timeout);
 	close(args->sock_child); // Worker closes the connection
 	free(args);				 // the arguments were malloc'd by accept
 	return NULL;
