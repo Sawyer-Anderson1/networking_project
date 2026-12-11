@@ -812,7 +812,7 @@ static void *maintenance(void *arg)
 
 static void print_help(void)
 {
-    printf("\nMidterm Demo Commands:\n"
+    printf("\nCommands:\n"
            "  REQ LIST  (or 'list')                              - request list of tracker files\n"
            "  GET <file>.track                                   - get tracker file & download file\n"
            "  createtracker <file> [desc]                        - auto-create tracker from %s/\n"
